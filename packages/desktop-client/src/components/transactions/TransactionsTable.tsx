@@ -28,6 +28,7 @@ import {
   SvgArrowDown,
   SvgArrowUp,
   SvgCheveronDown,
+  SvgTuning,
 } from '@actual-app/components/icons/v1';
 import {
   SvgAlertTriangle,
@@ -43,6 +44,7 @@ import {
 import { Popover } from '@actual-app/components/popover';
 import { styles } from '@actual-app/components/styles';
 import { Text } from '@actual-app/components/text';
+import { TextOneLine } from '@actual-app/components/text-one-line';
 import { theme } from '@actual-app/components/theme';
 import { Tooltip } from '@actual-app/components/tooltip';
 import { View } from '@actual-app/components/view';
@@ -87,6 +89,7 @@ import { CategoryAutocomplete } from '#components/autocomplete/CategoryAutocompl
 import { PayeeAutocomplete } from '#components/autocomplete/PayeeAutocomplete';
 import { TagAutocomplete } from '#components/autocomplete/TagAutocomplete';
 import { TransferDirectionIcon } from '#components/common/TransferDirectionIcon';
+import { canCreateCategoryRuleFromTransaction } from '#components/rules/rule-helpers';
 import { getStatusProps } from '#components/schedules/StatusBadge';
 import type { StatusTypes } from '#components/schedules/StatusBadge';
 import { DateSelect } from '#components/select/DateSelect';
@@ -124,6 +127,7 @@ import type {
   OnDragChangeCallback,
   OnDropCallback,
 } from '#hooks/useDragDrop';
+import { useFeatureFlag } from '#hooks/useFeatureFlag';
 import { useLocalPref } from '#hooks/useLocalPref';
 import { useMergedRefs } from '#hooks/useMergedRefs';
 import { usePrevious } from '#hooks/usePrevious';
@@ -133,6 +137,11 @@ import { SheetNameProvider } from '#hooks/useSheetName';
 import { useSplitsExpanded } from '#hooks/useSplitsExpanded';
 import type { SplitsExpandedContextValue } from '#hooks/useSplitsExpanded';
 import { useSyncedPref } from '#hooks/useSyncedPref';
+import {
+  useRuleEditorActions,
+  useTransactionRuleStatuses,
+} from '#hooks/useTransactionRuleStatus';
+import type { TransactionRuleStatus } from '#hooks/useTransactionRuleStatus';
 import { pushModal } from '#modals/modalsSlice';
 import { NotesTagFormatter } from '#notes/NotesTagFormatter';
 import { addNotification } from '#notifications/notificationsSlice';
@@ -1059,6 +1068,10 @@ type TransactionProps = {
   onDrop?: OnDropCallback;
   index: number;
   amountColumnWidths: AmountColumnWidths;
+  isTransactionRulesUIEnabled?: boolean;
+  ruleStatus?: TransactionRuleStatus | null;
+  onOpenEditRule?: (rule: RuleEntity) => void;
+  onOpenCreateRule?: (transaction: TransactionEntity) => void;
 };
 
 const Transaction = memo(function Transaction({
@@ -1120,6 +1133,10 @@ const Transaction = memo(function Transaction({
   onDrop,
   index,
   amountColumnWidths,
+  isTransactionRulesUIEnabled = false,
+  ruleStatus,
+  onOpenEditRule,
+  onOpenCreateRule,
 }: TransactionProps) {
   const { t } = useTranslation();
 
@@ -1969,6 +1986,104 @@ const Transaction = memo(function Transaction({
                 onUpdate('category', value);
               }
             }}
+            unexposedContent={({ value, formatter }) => {
+              const label = formatter
+                ? formatter(value ?? '')
+                : String(value || '');
+              const hasRule =
+                isTransactionRulesUIEnabled && ruleStatus?.categorizingRule;
+              const isRuleApplied =
+                isTransactionRulesUIEnabled && ruleStatus?.isCategorizedByRule;
+              const isOverridden =
+                isTransactionRulesUIEnabled && ruleStatus?.isOverridden;
+              const willApply =
+                isTransactionRulesUIEnabled &&
+                ruleStatus?.status === 'will-apply';
+
+              return (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    width: '100%',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <TextOneLine style={{ flex: 1, minWidth: 0 }}>
+                    {label}
+                  </TextOneLine>
+
+                  {hasRule && (
+                    <Tooltip
+                      content={
+                        <View style={{ padding: 8, maxWidth: 300, gap: 6 }}>
+                          <Text style={{ fontWeight: 600 }}>
+                            {isRuleApplied ? (
+                              <Trans>Categorized by rule</Trans>
+                            ) : willApply ? (
+                              <Trans>Rule will apply</Trans>
+                            ) : (
+                              <Trans>Rule Overridden</Trans>
+                            )}
+                          </Text>
+                          {ruleStatus.ruleSummary && (
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                color: theme.pageTextSubdued,
+                              }}
+                            >
+                              {ruleStatus.ruleSummary}
+                            </Text>
+                          )}
+                          <Button
+                            variant="primary"
+                            style={{
+                              height: 24,
+                              padding: '2px 8px',
+                              fontSize: 11,
+                              alignSelf: 'flex-start',
+                              marginTop: 2,
+                            }}
+                            onPress={() => {
+                              if (ruleStatus?.categorizingRule) {
+                                onOpenEditRule?.(ruleStatus.categorizingRule);
+                              }
+                            }}
+                          >
+                            <Trans>Edit Rule</Trans>
+                          </Button>
+                        </View>
+                      }
+                      placement="bottom start"
+                      triggerProps={{ delay: 300, isDisabled: !selected }}
+                    >
+                      <View
+                        style={{
+                          marginLeft: 4,
+                          flexShrink: 0,
+                          cursor: selected ? 'pointer' : 'default',
+                          color: isRuleApplied
+                            ? theme.pageTextPositive
+                            : isOverridden
+                              ? theme.warningText
+                              : theme.pageTextSubdued,
+                        }}
+                        onClick={e => {
+                          if (selected && ruleStatus?.categorizingRule) {
+                            e.stopPropagation();
+                            onOpenEditRule?.(ruleStatus.categorizingRule);
+                          }
+                        }}
+                      >
+                        <SvgTuning width={13} height={13} />
+                      </View>
+                    </Tooltip>
+                  )}
+                </View>
+              );
+            }}
           >
             {({
               onBlur,
@@ -1996,6 +2111,64 @@ const Transaction = memo(function Transaction({
                   onUpdate={onUpdate}
                   onSelect={onSave}
                   showHiddenCategories={showHiddenCategories}
+                  footer={
+                    isTransactionRulesUIEnabled &&
+                    (ruleStatus?.categorizingRule ||
+                      canCreateCategoryRuleFromTransaction(transaction)) ? (
+                      <View
+                        style={{
+                          padding: '6px 10px',
+                          borderTop: `1px solid ${theme.menuBorder}`,
+                          backgroundColor: theme.menuBackground,
+                        }}
+                      >
+                        <Button
+                          variant="bare"
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                            color: theme.pageText,
+                            fontSize: 12,
+                            padding: '4px 8px',
+                            borderRadius: 4,
+                            width: '100%',
+                            justifyContent: 'flex-start',
+                          }}
+                          onPress={() => {
+                            if (ruleStatus?.categorizingRule) {
+                              onOpenEditRule?.(ruleStatus.categorizingRule);
+                            } else {
+                              onOpenCreateRule?.(transaction);
+                            }
+                          }}
+                        >
+                          <SvgTuning
+                            width={13}
+                            height={13}
+                            style={{
+                              color: ruleStatus?.categorizingRule
+                                ? ruleStatus.isCategorizedByRule
+                                  ? theme.pageTextPositive
+                                  : ruleStatus.isOverridden
+                                    ? theme.warningText
+                                    : theme.pageTextSubdued
+                                : theme.pageTextSubdued,
+                            }}
+                          />
+                          <Text>
+                            {ruleStatus?.categorizingRule ? (
+                              <Trans>Edit rule for this transaction...</Trans>
+                            ) : (
+                              <Trans>
+                                Create rule from this transaction...
+                              </Trans>
+                            )}
+                          </Text>
+                        </Button>
+                      </View>
+                    ) : undefined
+                  }
                 />
               </SheetNameProvider>
             )}
@@ -2478,6 +2651,10 @@ type NewTransactionProps = {
     [id: TransactionEntity['id']]: AccountEntity | null;
   };
   showHiddenCategories?: boolean;
+  isTransactionRulesUIEnabled?: boolean;
+  ruleStatuses?: Record<string, TransactionRuleStatus>;
+  onOpenEditRule?: (rule: RuleEntity) => void;
+  onOpenCreateRule?: (transaction: TransactionEntity) => void;
 };
 function NewTransaction({
   transactions,
@@ -2509,6 +2686,10 @@ function NewTransaction({
   onNotesTagClick,
   balance,
   showHiddenCategories,
+  isTransactionRulesUIEnabled,
+  ruleStatuses,
+  onOpenEditRule,
+  onOpenCreateRule,
 }: NewTransactionProps) {
   const error = transactions[0].error;
   const isDeposit = transactions[0].amount > 0;
@@ -2582,6 +2763,10 @@ function NewTransaction({
           showSelection
           allowSplitTransaction
           showHiddenCategories={showHiddenCategories}
+          isTransactionRulesUIEnabled={isTransactionRulesUIEnabled}
+          ruleStatus={ruleStatuses?.[transaction.id] ?? null}
+          onOpenEditRule={onOpenEditRule}
+          onOpenCreateRule={onOpenCreateRule}
         />
       ))}
       <View
@@ -2795,6 +2980,20 @@ function TransactionTableInner({
     props.balances,
   );
 
+  // One batched rule-status request for the whole table (plus any
+  // in-progress new transactions) instead of one request per row.
+  const isTransactionRulesUIEnabled = useFeatureFlag('transactionRulesUI');
+  const transactionsForRuleCheck = props.isAdding
+    ? [...transactionsToRender, ...props.newTransactions]
+    : transactionsToRender;
+  const { ruleStatuses, refresh: refreshRuleStatuses } =
+    useTransactionRuleStatuses(
+      transactionsForRuleCheck,
+      isTransactionRulesUIEnabled,
+    );
+  const { openEditRule, openCreateRule } =
+    useRuleEditorActions(refreshRuleStatuses);
+
   const renderRow: TableProps<TransactionEntity>['renderItem'] = ({
     item,
     index,
@@ -2947,6 +3146,10 @@ function TransactionTableInner({
         onDragChange={props.onDragChange}
         onDrop={props.onDrop}
         index={index}
+        isTransactionRulesUIEnabled={isTransactionRulesUIEnabled}
+        ruleStatus={ruleStatuses[trans.id] ?? null}
+        onOpenEditRule={openEditRule}
+        onOpenCreateRule={openCreateRule}
       />
     );
   };
@@ -3009,6 +3212,10 @@ function TransactionTableInner({
               onNotesTagClick={onNotesTagClick}
               onDistributeRemainder={props.onDistributeRemainder}
               showHiddenCategories={showHiddenCategories}
+              isTransactionRulesUIEnabled={isTransactionRulesUIEnabled}
+              ruleStatuses={ruleStatuses}
+              onOpenEditRule={openEditRule}
+              onOpenCreateRule={openCreateRule}
             />
           </View>
         )}

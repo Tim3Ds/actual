@@ -490,6 +490,204 @@ export async function runRules(
   return result;
 }
 
+export type TransactionRuleStatus = {
+  categorizingRule: RuleEntity | null;
+  status: 'applied' | 'will-apply' | 'overridden' | 'none';
+  isCategorizedByRule: boolean;
+  isOverridden: boolean;
+  ruleCategoryId: string | null;
+  ruleSummary: string | null;
+  matchedRules: RuleEntity[];
+};
+
+export async function checkTransactionRules(
+  trans: TransactionEntity,
+  accounts: Map<string, db.DbAccount> | null = null,
+): Promise<TransactionRuleStatus> {
+  await ensureFormulaPreferencesLoaded();
+
+  let accountsMap: Map<string, db.DbAccount> = null;
+  if (accounts === null) {
+    accountsMap = new Map(
+      (await db.getAccounts()).map(account => [account.id, account]),
+    );
+  } else {
+    accountsMap = accounts;
+  }
+
+  // Match runRules: a missing payee/category is matched as null so a
+  // "payee is nothing" condition can still match.
+  const normalizedTrans = { ...trans };
+  for (const field of NULLABLE_RULE_FIELDS) {
+    if (normalizedTrans[field] === undefined) {
+      normalizedTrans[field] = null;
+    }
+  }
+
+  let workingTrans = await prepareTransactionForRules(
+    normalizedTrans,
+    accountsMap,
+  );
+  let lastCategoryIdForGroup: string | null = workingTrans.category ?? null;
+  let lastAccountIdForGroup: string | null = workingTrans.account ?? null;
+
+  let scheduleRuleID = '';
+  if (trans.schedule != null) {
+    const ruleId = await getRuleIdFromScheduleId(trans.schedule);
+    if (ruleId != null) {
+      scheduleRuleID = ruleId;
+    }
+  }
+
+  const RuleIdsLinkedToSchedules =
+    await getAllRuleIdsFromSchedules(scheduleRuleID);
+
+  // Completed schedules are kept around for reference, so their rules must
+  // not link new transactions that happen to match (same as runRules).
+  const completedScheduleRuleIds = await getCompletedScheduleRuleIds();
+
+  const rules = rankRules(
+    fastSetMerge(
+      firstcharIndexer.getApplicableRules(trans),
+      payeeIndexer.getApplicableRules(trans),
+    ),
+  );
+
+  const formulaStrings = rules.flatMap(rule =>
+    collectFormulasFromActions(rule.actions),
+  );
+  workingTrans._balanceOfPrefetched = await prefetchBalanceOfForTransaction(
+    workingTrans,
+    accountsMap,
+    formulaStrings,
+  );
+
+  let categorizingRule: RuleEntity | null = null;
+  let ruleCategoryId: string | null = null;
+  const matchedRules: RuleEntity[] = [];
+
+  for (let i = 0; i < rules.length; i++) {
+    const currentRule = rules[i];
+    let matched = false;
+
+    if (scheduleRuleID !== '') {
+      if (currentRule.id === scheduleRuleID) {
+        // bypass condition checking, same as runRules
+        matched = true;
+      } else if (RuleIdsLinkedToSchedules.includes(currentRule.id)) {
+        continue;
+      } else {
+        matched = currentRule.evalConditions(workingTrans);
+      }
+    } else if (completedScheduleRuleIds.has(currentRule.id)) {
+      continue;
+    } else {
+      matched = currentRule.evalConditions(workingTrans);
+    }
+
+    if (matched) {
+      matchedRules.push(currentRule.serialize());
+
+      for (const action of currentRule.actions) {
+        if (action.field === 'category' && action.op === 'set') {
+          categorizingRule = currentRule.serialize();
+          ruleCategoryId = String(action.value);
+        }
+      }
+
+      // Advance the working transaction exactly as runRules does, so a
+      // later rule whose conditions depend on an earlier rule's actions
+      // is evaluated against the updated state, not the original.
+      workingTrans = Object.assign(
+        {},
+        workingTrans,
+        currentRule.execActions(workingTrans),
+      );
+
+      // resolvePayeeNameForRules would insert a new payee into the
+      // database; inspection must not persist anything. Resolve to an
+      // existing payee when there is one, and otherwise keep the
+      // pending name so later payee_name conditions still see it.
+      if (workingTrans.payee === 'new') {
+        if (workingTrans.payee_name) {
+          const existingPayee = await getPayeeByName(
+            workingTrans.payee_name,
+          );
+          if (existingPayee) {
+            workingTrans.payee = existingPayee.id;
+          }
+        } else {
+          workingTrans.payee = null;
+        }
+      }
+
+      lastCategoryIdForGroup = await refreshCategoryGroupIfChanged(
+        workingTrans,
+        lastCategoryIdForGroup,
+      );
+      lastAccountIdForGroup = await refreshAccountGroupIfChanged(
+        workingTrans,
+        lastAccountIdForGroup,
+        accountsMap,
+      );
+    }
+  }
+
+  let status: TransactionRuleStatus['status'] = 'none';
+  if (categorizingRule != null && ruleCategoryId != null) {
+    if (trans.category === ruleCategoryId) {
+      status = 'applied';
+    } else if (!trans.category) {
+      status = 'will-apply';
+    } else {
+      status = 'overridden';
+    }
+  }
+
+  let ruleSummary: string | null = null;
+  if (categorizingRule && categorizingRule.conditions.length > 0) {
+    ruleSummary = categorizingRule.conditions
+      .map(c => {
+        const valStr =
+          typeof c.value === 'object' && c.value !== null
+            ? JSON.stringify(c.value)
+            : String(c.value ?? '');
+        return `${String(c.field)} ${String(c.op)} ${valStr}`;
+      })
+      .join(', ');
+  }
+
+  return {
+    categorizingRule,
+    status,
+    isCategorizedByRule: status === 'applied',
+    isOverridden: status === 'overridden',
+    ruleCategoryId,
+    ruleSummary,
+    matchedRules,
+  };
+}
+
+export async function checkTransactionsRules(
+  transactions: TransactionEntity[],
+): Promise<Record<string, TransactionRuleStatus>> {
+  if (!transactions || transactions.length === 0) {
+    return {};
+  }
+
+  const accounts: db.DbAccount[] = await db.getAccounts();
+  const accountsMap = new Map(accounts.map(account => [account.id, account]));
+
+  const results: Record<string, TransactionRuleStatus> = {};
+  for (const trans of transactions) {
+    const status = await checkTransactionRules(trans, accountsMap);
+    if (trans.id) {
+      results[trans.id] = status;
+    }
+  }
+  return results;
+}
+
 function conditionSpecialCases(cond: Condition | null): Condition | null {
   if (!cond) {
     return cond;
